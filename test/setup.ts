@@ -2,7 +2,7 @@ export {};
 
 const globalWithCreateDiv = globalThis as typeof globalThis & {
     createDiv?: () => HTMLDivElement;
-    createSpan?: () => HTMLSpanElement;
+    createSpan?: unknown;
 };
 
 if (!globalWithCreateDiv.createDiv) {
@@ -28,7 +28,11 @@ if (typeof globalThis.createEl !== 'function') {
 }
 
 if (!globalWithCreateDiv.createSpan) {
-    globalWithCreateDiv.createSpan = () => document.createElement('span');
+    globalWithCreateDiv.createSpan = (options?: { text?: string }) => {
+        const element = document.createElement('span');
+        element.textContent = options?.text ?? '';
+        return element;
+    };
 }
 
 const elementPrototype = Element.prototype as Element & {

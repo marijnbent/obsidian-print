@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { TFile } from 'obsidian';
+import * as obsidian from 'obsidian';
+import { MarkdownRenderer, TFile } from 'obsidian';
 import { generatePreviewContent } from '../src/utils/generatePreviewContent';
 
 function createFile() {
@@ -199,5 +200,111 @@ flowchart TD
         expect(content?.querySelector('.metadata-container')).toBeFalsy();
         expect(content?.textContent).not.toContain('Native properties');
         expect(content?.textContent).toContain('Body copy');
+    });
+
+    it.each([
+        ['---\n---\nKeep this\n\n---\nEnd', 'Keep this\n\n---\nEnd'],
+        ['---\ntitle: A\n---\nBody\n\n---\nEnd', 'Body\n\n---\nEnd'],
+        ['---\r\ntitle: A\r\n---\r\nBody', 'Body']
+    ])('strips only the frontmatter block from %j', async (markdown, body) => {
+        const app = {
+            vault: { cachedRead: async () => markdown },
+            metadataCache: { getFileCache: () => undefined }
+        };
+
+        const content = await generatePreviewContent(createFile(), false, app as never);
+        expect(content?.textContent).toBe(body);
+    });
+
+    it('keeps rendering diagrams after one fails', async () => {
+        const render = vi.fn(async (_id: string, source: string) => {
+            if (source === 'broken') {
+                throw new Error('Parse error');
+            }
+            return { svg: `<svg><text>${source}</text></svg>` };
+        });
+        vi.spyOn(obsidian, 'loadMermaid').mockResolvedValue({ render } as never);
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+        const content = await generatePreviewContent(
+            '```mermaid\nbroken\n```\n```mermaid\nvalid\n```',
+            false,
+            {} as never
+        );
+        vi.restoreAllMocks();
+
+        expect(content?.querySelector('pre')?.textContent).toBe('broken');
+        expect(content?.querySelector('.mermaid')?.textContent).toBe('valid');
+    });
+
+    it('resolves selection links from the source note', async () => {
+        const render = vi.spyOn(MarkdownRenderer, 'render');
+        await generatePreviewContent('![](img/a.png)', false, {} as never, false, 'notes/a.md');
+        expect(render.mock.calls[0][3]).toBe('notes/a.md');
+        render.mockRestore();
+    });
+
+    it.each([
+        ['<h1>print-demo</h1><p>Body</p>', 1],
+        ['<div class="el-h1"><h1>print-demo</h1></div><p>Body</p>', 1],
+        ['<p>Intro</p><h1>print-demo</h1>', 2],
+        ['<h1>Other</h1>', 2]
+    ])('adds the note title once for %s', async (html, headings) => {
+        const render = vi.spyOn(MarkdownRenderer, 'render')
+            .mockImplementation(async (_app, _markdown, container) => { container.insertAdjacentHTML('beforeend', html); });
+        const app = {
+            vault: { cachedRead: async () => '' },
+            metadataCache: { getFileCache: () => ({ frontmatter: { status: 'open' } }) }
+        };
+
+        const content = await generatePreviewContent(createFile(), true, app as never, true);
+        render.mockRestore();
+
+        expect(content?.querySelectorAll('h1')).toHaveLength(headings);
+        expect(content?.querySelector('h1')?.textContent).toBe('print-demo');
+        expect(content?.firstElementChild?.className).toBe('obsidian-print-frontmatter');
+    });
+
+    it('gives up on a renderer that never finishes', async () => {
+        vi.useFakeTimers();
+        const render = vi.spyOn(MarkdownRenderer, 'render').mockReturnValue(new Promise(() => undefined));
+        const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const app = { vault: { cachedRead: async () => 'Body' }, metadataCache: { getFileCache: () => null } };
+
+        const result = generatePreviewContent(createFile(), false, app as never);
+        await vi.advanceTimersByTimeAsync(61000);
+
+        await expect(result).resolves.toBeUndefined();
+        expect(document.querySelector('.obsidian-print-render-stage')).toBeNull();
+        render.mockRestore();
+        error.mockRestore();
+        vi.useRealTimers();
+    });
+
+    it('marks the source of embedded notes for their images', async () => {
+        const child = Object.assign(new TFile(), { path: 'B/Child.md' });
+        const render = vi.spyOn(MarkdownRenderer, 'render').mockImplementation(async (_app, _markdown, element) => {
+            element.innerHTML = '<div class="internal-embed markdown-embed is-loaded" src="Child#Part">Text<div class="internal-embed markdown-embed is-loaded" src="#Other">More</div></div>';
+        });
+        const getFirstLinkpathDest = vi.fn(() => child);
+        const app = {
+            vault: { cachedRead: async () => 'Body' },
+            metadataCache: { getFileCache: () => null, getFirstLinkpathDest }
+        };
+
+        const content = await generatePreviewContent(createFile(), false, app as never);
+
+        expect(Array.from(content!.querySelectorAll('.markdown-embed'), (embed) => embed.getAttribute('data-obsidian-print-source-path')))
+            .toEqual(['B/Child.md', 'B/Child.md']);
+        expect(getFirstLinkpathDest).toHaveBeenCalledExactlyOnceWith('Child', 'notes/print-demo.md');
+        render.mockRestore();
+    });
+
+    it('keeps text below a line that only looks like frontmatter', async () => {
+        const app = { vault: { cachedRead: async () => '---  \nKeep this\n\n---\nEnd' }, metadataCache: { getFileCache: () => null } };
+        const render = vi.spyOn(MarkdownRenderer, 'render');
+        await generatePreviewContent(createFile(), false, app as never);
+        expect(render.mock.calls[0][1]).toContain('Keep this');
+        render.mockRestore();
     });
 });

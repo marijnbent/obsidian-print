@@ -1,5 +1,7 @@
 import { syncPrintableCloneState } from './syncPrintableClone';
 
+const PRINT_CONTENT_SECURITY_POLICY = "default-src 'none'; img-src * data: blob: app:; style-src 'unsafe-inline' data: https:; font-src data: https:";
+
 const TARGET_SELECTOR_PATTERNS = [
     /mjx-/i,
     /mathjax/i,
@@ -106,6 +108,13 @@ export function createStandalonePrintHtml(
     );
 
     return `<!DOCTYPE html>${serializedHtml}`;
+}
+
+export function restrictPrintHtml(html: string): string {
+    return html.replace(
+        '<head>',
+        `<head><meta http-equiv="Content-Security-Policy" content="${PRINT_CONTENT_SECURITY_POLICY}">`
+    );
 }
 
 /** Create a local stylesheet URL without adding a style element to the document. */

@@ -1,5 +1,7 @@
 import html2canvas from 'html2canvas-pro';
 import { PDFDocument } from 'pdf-lib';
+import { waitForDocumentAssets } from './documentAssets';
+import { withTimeout } from './withTimeout';
 
 const A4_WIDTH_MM = 210;
 const A4_HEIGHT_MM = 297;
@@ -15,6 +17,18 @@ const POSITION_TOLERANCE_PX = 1;
 const PAGE_EDGE_SAFETY_PX = 72;
 const PAGE_START_SPACE_PX = 24;
 const MAX_PDF_PAGES = 1000;
+const CAPTURE_TIMEOUT_MS = 60000;
+const MIN_IMAGE_CACHE_SIZE = 100;
+const MAX_IMAGE_CACHE_SIZE = 10000;
+
+const UNSUPPORTED_STYLES: { property: string; pattern: RegExp; replacement: Record<string, string> }[] = [
+    { property: 'clip-path', pattern: /^[a-z]+-box\b|\s[a-z]+-box$/, replacement: { 'clip-path': 'none' } },
+    { property: 'rotate', pattern: /\s/, replacement: { rotate: 'none' } },
+    { property: 'font-style', pattern: /\s/, replacement: { 'font-style': 'italic' } },
+    { property: 'font-variant-ligatures', pattern: /\s/, replacement: { 'font-variant-ligatures': 'normal' } },
+    { property: 'text-transform', pattern: /\s/, replacement: { 'text-transform': 'none' } },
+    { property: '-webkit-background-clip', pattern: /\btext\b/, replacement: { background: 'none', color: 'inherit' } }
+];
 
 const AVOID_PAGE_BREAK_SELECTOR = [
     '.callout',
@@ -37,6 +51,11 @@ const AVOID_PAGE_BREAK_SELECTOR = [
     'p'
 ].join(',');
 
+export interface IosPdfDocument {
+    data: ArrayBuffer;
+    failedImageCount: number;
+}
+
 export interface PageBreakBlock {
     top: number;
     bottom: number;
@@ -52,7 +71,7 @@ export interface PdfPageSlice {
 }
 
 /** Render the portable print document as bounded page images in an A4 PDF. */
-export async function createIosPdfDocument(html: string): Promise<ArrayBuffer> {
+export async function createIosPdfDocument(html: string): Promise<IosPdfDocument> {
     const frame = createRenderFrame();
 
     try {
@@ -61,10 +80,9 @@ export async function createIosPdfDocument(html: string): Promise<ArrayBuffer> {
             throw new Error('Could not create the PDF render document.');
         }
 
-        writeRenderDocument(frameDocument, html);
-        await waitForDocumentStyles(frameDocument);
-        activatePrintStyles(frameDocument);
-        await waitForDocumentAssets(frameDocument);
+        const captureCss = writeRenderDocument(frameDocument, html);
+        applyCaptureCss(frameDocument, captureCss);
+        const failedImageCount = await waitForDocumentAssets(frameDocument);
         await waitForLayout();
 
         const root = frameDocument.body;
@@ -79,7 +97,10 @@ export async function createIosPdfDocument(html: string): Promise<ArrayBuffer> {
             []
         );
 
-        return await renderPageSlices(root, pageSlices);
+        return {
+            data: await renderPageSlices(root, pageSlices, captureCss),
+            failedImageCount
+        };
     } finally {
         frame.remove();
     }
@@ -190,42 +211,32 @@ function createRenderFrame(): HTMLIFrameElement {
     return frame;
 }
 
-function writeRenderDocument(doc: Document, html: string): void {
+function writeRenderDocument(doc: Document, html: string): string {
     const parsedDocument = new DOMParser().parseFromString(html, 'text/html');
     parsedDocument.querySelectorAll('script').forEach((script) => script.remove());
+    const captureCss = extractCaptureCss(parsedDocument);
 
     const importedHtml = doc.importNode(parsedDocument.documentElement, true);
     doc.replaceChild(importedHtml, doc.documentElement);
+    return captureCss;
 }
 
-function activatePrintStyles(doc: Document): void {
-    const printRules: string[] = [];
+function extractCaptureCss(doc: Document): string {
+    const links = Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"][href^="data:text/css"]'));
+    const stylesheet = new CSSStyleSheet();
+    stylesheet.replaceSync(links
+        .map((link) => decodeURIComponent(link.href.slice(link.href.indexOf(',') + 1)))
+        .join('\n'));
+    links.forEach((link) => link.remove());
 
-    Array.from(doc.styleSheets).forEach((styleSheet) => {
-        let rules: CSSRuleList;
+    const rules = Array.from(stylesheet.cssRules).flatMap((rule) => (
+        rule instanceof CSSMediaRule && /\bprint\b/i.test(rule.conditionText)
+            ? Array.from(rule.cssRules, (nestedRule) => nestedRule.cssText)
+            : [rule.cssText]
+    ));
 
-        try {
-            rules = styleSheet.cssRules;
-        } catch {
-            return;
-        }
-
-        Array.from(rules).forEach((rule) => {
-            if (!(rule instanceof CSSMediaRule)) {
-                return;
-            }
-
-            const mediaRule = rule;
-            if (!/\bprint\b/i.test(mediaRule.conditionText)) {
-                return;
-            }
-
-            printRules.push(...Array.from(mediaRule.cssRules, (nestedRule) => nestedRule.cssText));
-        });
-    });
-
-    const captureCss = `
-${printRules.join('\n')}
+    return `
+${rules.join('\n')}
 html,
 body {
     width: ${PAGE_CONTENT_WIDTH_PX}px !important;
@@ -243,51 +254,13 @@ body {
     transition: none !important;
 }
 `;
+}
+
+function applyCaptureCss(doc: Document, cssText: string): void {
     const StyleSheet = doc.defaultView?.CSSStyleSheet ?? CSSStyleSheet;
     const stylesheet = new StyleSheet();
-    stylesheet.replaceSync(captureCss);
+    stylesheet.replaceSync(cssText);
     doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, stylesheet];
-}
-
-async function waitForDocumentStyles(doc: Document): Promise<void> {
-    await Promise.all(Array.from(doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))
-        .map(waitForStylesheet));
-}
-
-async function waitForStylesheet(stylesheet: HTMLLinkElement): Promise<void> {
-    if (stylesheet.sheet) {
-        return;
-    }
-
-    await Promise.race([
-        new Promise<void>((resolve) => {
-            stylesheet.addEventListener('load', () => resolve(), { once: true });
-            stylesheet.addEventListener('error', () => resolve(), { once: true });
-        }),
-        new Promise<void>((resolve) => window.setTimeout(resolve, ASSET_TIMEOUT_MS))
-    ]);
-}
-
-async function waitForDocumentAssets(doc: Document): Promise<void> {
-    const imagePromises = Array.from(doc.images)
-        .filter((image) => !image.complete)
-        .map((image) => new Promise<void>((resolve) => {
-            image.addEventListener('load', () => resolve(), { once: true });
-            image.addEventListener('error', () => resolve(), { once: true });
-        }));
-    const fontPromise = doc.fonts?.ready
-        .then(() => undefined)
-        .catch(() => undefined) ?? Promise.resolve();
-    let timeoutId = 0;
-    const timeout = new Promise<void>((resolve) => {
-        timeoutId = window.setTimeout(resolve, ASSET_TIMEOUT_MS);
-    });
-
-    await Promise.race([
-        Promise.all([fontPromise, ...imagePromises]).then(() => undefined),
-        timeout
-    ]);
-    window.clearTimeout(timeoutId);
 }
 
 async function waitForLayout(): Promise<void> {
@@ -326,10 +299,6 @@ export function addPageBreakSpacers(root: HTMLElement): void {
         const documentHeight = getDocumentHeight(root);
         const naturalPageEnd = pageStart + PAGE_CONTENT_HEIGHT_PX;
 
-        if (naturalPageEnd >= documentHeight) {
-            return;
-        }
-
         const forcedBreaks = positionElements(
             root,
             forcedBreakElements.filter((element) => !handledForcedBreaks.has(element))
@@ -354,6 +323,8 @@ export function addPageBreakSpacers(root: HTMLElement): void {
                     handledForcedBreaks.add(target.element);
                 }
             }
+        } else if (naturalPageEnd >= documentHeight) {
+            return;
         }
 
         pageStart = naturalPageEnd;
@@ -385,7 +356,7 @@ function addSpaceBeforeElement(
 ): void {
     const rootTop = root.getBoundingClientRect().top;
     const elementTop = element.getBoundingClientRect().top - rootTop;
-    const spacer = createPageBreakSpacer(element);
+    const spacer = createDiv();
     let spacerHeight = pageEnd + PAGE_START_SPACE_PX - elementTop;
 
     spacer.setAttribute('aria-hidden', 'true');
@@ -400,27 +371,28 @@ function addSpaceBeforeElement(
     }
 }
 
-function createPageBreakSpacer(element: HTMLElement): HTMLElement {
-    const block = element.ownerDocument.body.createDiv();
-    block.remove();
-    return block;
-}
-
 function setSpacerHeight(spacer: HTMLElement, height: number): void {
     const cssHeight = `${Math.max(0, height)}px`;
     spacer.style.setProperty('height', cssHeight, 'important');
     spacer.style.setProperty('min-height', cssHeight, 'important');
 }
 
-async function renderPageSlices(root: HTMLElement, slices: PdfPageSlice[]): Promise<ArrayBuffer> {
+async function renderPageSlices(
+    root: HTMLElement,
+    slices: PdfPageSlice[],
+    captureCss: string
+): Promise<ArrayBuffer> {
     const pdf = await PDFDocument.create();
     const pageWidth = A4_WIDTH_MM * PDF_POINTS_PER_MM;
     const pageHeight = A4_HEIGHT_MM * PDF_POINTS_PER_MM;
     const imageWidth = pageWidth - (PAGE_MARGIN_PT * 2);
     const imageMaxHeight = pageHeight - (PAGE_MARGIN_PT * 2);
 
+    const maxCacheSize = getImageCacheSize(root);
+
     for (const slice of slices) {
-        const canvas = await html2canvas(root, {
+        const canvas = await withTimeout(html2canvas(root, {
+            canvas: createPageCanvas(slice.height),
             x: 0,
             y: slice.y,
             width: PAGE_CONTENT_WIDTH_PX,
@@ -430,14 +402,20 @@ async function renderPageSlices(root: HTMLElement, slices: PdfPageSlice[]): Prom
             useCORS: true,
             allowTaint: false,
             imageTimeout: ASSET_TIMEOUT_MS,
+            maxCacheSize,
             logging: false,
             removeContainer: true,
+            onclone: (clonedDocument) => {
+                applyCaptureCss(clonedDocument, captureCss);
+                moveAfterContentToEnd(clonedDocument);
+                simplifyUnsupportedStyles(clonedDocument);
+            },
             foreignObjectRendering: false,
             scrollX: 0,
             scrollY: 0,
             windowWidth: PAGE_CONTENT_WIDTH_PX,
             windowHeight: PAGE_CONTENT_HEIGHT_PX
-        });
+        }), CAPTURE_TIMEOUT_MS, 'Creating a PDF page took too long.');
 
         try {
             const jpegBytes = await canvasToJpeg(canvas);
@@ -460,6 +438,74 @@ async function renderPageSlices(root: HTMLElement, slices: PdfPageSlice[]): Prom
 
     const pdfBytes = await pdf.save({ useObjectStreams: true });
     return pdfBytes.slice().buffer;
+}
+
+function createPageCanvas(pageHeight: number): HTMLCanvasElement {
+    const canvas = createEl('canvas');
+    canvas.width = Math.floor(PAGE_CONTENT_WIDTH_PX * RENDER_SCALE);
+    canvas.height = Math.floor(pageHeight * RENDER_SCALE);
+
+    const context = canvas.getContext('2d');
+    const font = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'font');
+    if (context && font) {
+        Object.defineProperty(context, 'font', {
+            get: () => font.get?.call(context) as string,
+            set: (value: string) => font.set?.call(context, quoteFontFamilies(value))
+        });
+    }
+
+    return canvas;
+}
+
+export function quoteFontFamilies(font: string): string {
+    const [, style, families] = /^(.*?[\d.]+px )(.+)$/.exec(font) ?? [];
+    if (!families) {
+        return font;
+    }
+
+    return style + families.split(', ').map((family) => (
+        /^(?:["']|-?[a-z_][\w-]*(?: [a-z_][\w-]*)*$)/i.test(family)
+            ? family
+            : `"${family.replace(/["\\]/g, '\\$&')}"`
+    )).join(', ');
+}
+
+export function simplifyUnsupportedStyles(doc: Document): void {
+    const view = doc.defaultView;
+    if (!view) {
+        return;
+    }
+
+    doc.querySelectorAll<HTMLElement>('*').forEach((element) => {
+        const styles = view.getComputedStyle(element);
+        UNSUPPORTED_STYLES.forEach(({ property, pattern, replacement }) => {
+            if (pattern.test(styles.getPropertyValue(property))) {
+                Object.entries(replacement).forEach(([name, value]) => {
+                    element.style.setProperty(name, value, 'important');
+                });
+                if ('color' in replacement) {
+                    element.querySelectorAll<HTMLElement>('html2canvaspseudoelement')
+                        .forEach((generated) => generated.style.setProperty('color', replacement.color, 'important'));
+                }
+            }
+        });
+    });
+}
+
+export function moveAfterContentToEnd(doc: Document): void {
+    doc.querySelectorAll('.___html2canvas___pseudoelement_after').forEach((element) => {
+        const generated = Array.from(element.children)
+            .filter((child) => child.localName === 'html2canvaspseudoelement');
+        const after = generated[generated.length - 1];
+        if (after) {
+            element.appendChild(after);
+        }
+    });
+}
+
+export function getImageCacheSize(root: HTMLElement): number {
+    const imageCount = root.querySelectorAll('img, svg').length;
+    return Math.min(imageCount + MIN_IMAGE_CACHE_SIZE, MAX_IMAGE_CACHE_SIZE);
 }
 
 async function canvasToJpeg(canvas: HTMLCanvasElement): Promise<Uint8Array> {

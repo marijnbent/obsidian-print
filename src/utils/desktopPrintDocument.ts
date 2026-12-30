@@ -1,8 +1,10 @@
+import { Notice } from 'obsidian';
+import { waitForDocumentAssets } from './documentAssets';
+import { assertPrintingAllowed } from './printLifecycle';
 import { applyRuntimePrintClasses } from './runtimePrintStyles';
 import { syncPrintableCloneState } from './syncPrintableClone';
 
 const TITLE_RESTORE_TIMEOUT_MS = 1000;
-const FRAME_CLEANUP_TIMEOUT_MS = 60000;
 
 /** Print through a local iframe without loading or injecting script elements. */
 export async function openDesktopPrintDocument(
@@ -12,6 +14,8 @@ export async function openDesktopPrintDocument(
     bodyClasses: string[] = [],
     includeAppClasses = true
 ): Promise<void> {
+    removeDesktopPrintFrames();
+
     const frame = createEl('iframe');
     frame.addClass('obsidian-print-frame');
     frame.setAttribute('aria-hidden', 'true');
@@ -21,7 +25,6 @@ export async function openDesktopPrintDocument(
 
     const previousTitle = document.title;
     let restoreTimer = 0;
-    let cleanupTimer = 0;
     let cleanedUp = false;
 
     const restoreTitle = () => {
@@ -35,7 +38,6 @@ export async function openDesktopPrintDocument(
 
         cleanedUp = true;
         restoreTitle();
-        window.clearTimeout(cleanupTimer);
         frame.remove();
     };
 
@@ -55,15 +57,24 @@ export async function openDesktopPrintDocument(
             includeAppClasses
         );
 
+        const failedImageCount = await waitForDocumentAssets(frameDocument);
+        assertPrintingAllowed();
+        if (failedImageCount > 0) {
+            new Notice(`${failedImageCount} ${failedImageCount === 1 ? 'image' : 'images'} could not be loaded for printing.`);
+        }
+
         frameWindow.addEventListener('afterprint', cleanup, { once: true });
         document.title = title;
         restoreTimer = window.setTimeout(restoreTitle, TITLE_RESTORE_TIMEOUT_MS);
-        cleanupTimer = window.setTimeout(cleanup, FRAME_CLEANUP_TIMEOUT_MS);
         frameWindow.print();
     } catch (error) {
         cleanup();
         throw error;
     }
+}
+
+export function removeDesktopPrintFrames(): void {
+    document.querySelectorAll('.obsidian-print-frame').forEach((frame) => frame.remove());
 }
 
 export function populateDesktopPrintDocument(
@@ -93,7 +104,8 @@ export function populateDesktopPrintDocument(
     }
 
     const clonedContent = content.cloneNode(true) as HTMLElement;
-    clonedContent.querySelectorAll('script').forEach((element) => element.remove());
     syncPrintableCloneState(content, clonedContent);
+    clonedContent.querySelectorAll('script').forEach((element) => element.remove());
+    clonedContent.querySelectorAll('img').forEach((image) => image.setAttribute('loading', 'eager'));
     doc.body.appendChild(clonedContent);
 }

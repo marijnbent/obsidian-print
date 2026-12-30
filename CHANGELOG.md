@@ -1,43 +1,37 @@
 # Changelog
 
-## 0.6.7 - 2026-10-20
+## 0.7.0 - 2026-12-30
 
-- Render frontmatter wiki-links with readable labels and Obsidian links.
+Prints are more complete, and you get a message when something could not be included.
 
-## 0.6.6 - 2026-09-09
+### New
 
-- Include configured summaries when printing Bases tables.
-- Render linked Bases group names without raw wiki-link markup.
+- Print a PDF from your vault, every page, without opening it first.
+- Embedded PDF pages such as `![[File.pdf#page=2]]` are now printed.
+- New desktop command **Print: Current note from your browser**. Use it when the normal print window fails or nothing reaches your printer.
+- Added troubleshooting help to the README.
 
-## 0.6.5 - 2026-09-05
+### Nothing missing from your prints
 
-- Load custom print CSS directly from the file on each print.
-- Add a snippets-folder button and clearer custom CSS setup guidance.
-- Explain missing CSS files and doubled file extensions.
+- Tables from Bases and Dataview, and other plugin content, finish loading before the print window opens. They could come out empty before.
+- Embedded Bases print all their rows.
+- Long embedded notes are no longer cut off.
+- A message tells you when an image, note or other content could not be printed.
 
-## 0.6.4 - 2026-09-03
+### Better looking
 
-- Added printing for multiple notes selected in the File Explorer.
-- Extended the combine-notes setting to selected notes.
+- Embedded notes now use the same font, size and color as the rest of the page.
 
-## 0.6.3 - 2026-08-29
+### iPhone, iPad and Android
 
-- Simplified iOS PDF byte handling.
-- Removed duplicate Mermaid print styles.
+- Notes with formulas no longer make the iPhone and iPad PDF fail.
+- Notes with many images keep all of them in the iPhone and iPad PDF.
+- Images from websites are now included in the iPhone and iPad PDF.
+- PDF files open directly in the share sheet or your default Android app.
 
-## 0.6.2 - 2026-08-29
+### More reliable
 
-- Fixed long properties sections leaving a blank first page.
-
-## 0.6.1 - 2026-08-28
-
-- Fixed the desktop print dialog on Obsidian 1.13.
-- Removed hidden print frames after failures and canceled print jobs.
-
-## 0.6.0 - 2026-08-28
-
-- Improved security and compatibility with Obsidian's plugin guidelines.
-- Added searchable settings on Obsidian 1.13 and later.
-- Replaced desktop and iOS print internals with script-free print flows.
-- Fixed custom CSS support for renamed configuration folders.
-- Added release artifact attestations and network-use documentation.
+- Pressing print twice no longer starts two prints.
+- Content that never finishes loading no longer blocks printing.
+- Values in password and hidden form fields are left out of prints.
+- Folders with many notes can take slightly longer, because the plugin now waits for their content.

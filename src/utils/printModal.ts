@@ -2,12 +2,14 @@ import { App, Platform } from 'obsidian';
 import { PrintPluginSettings } from '../types';
 import {
     createStandalonePrintHtml,
-    getTargetedRuntimePrintCss
+    getTargetedRuntimePrintCss,
+    restrictPrintHtml
 } from './runtimePrintStyles';
 import { openDebugPrintPreview } from './printEnvironment';
 import { openAndroidPrintDocument } from './androidPrintDocument';
 import { openIosPrintDocument } from './iosPrintDocument';
 import { openDesktopPrintDocument } from './desktopPrintDocument';
+import { openBrowserPrintDocument } from './browserPrintDocument';
 
 /** Print prepared content through the platform-specific print flow. */
 export async function openPrintModal(
@@ -16,7 +18,8 @@ export async function openPrintModal(
     content: HTMLElement,
     settings: PrintPluginSettings,
     cssString: string,
-    bodyClasses: string[] = []
+    bodyClasses: string[] = [],
+    openInBrowser = false
 ): Promise<void> {
     const includeThemeStyles = !settings.normalizeStyle;
     const runtimeCss = includeThemeStyles
@@ -34,7 +37,19 @@ export async function openPrintModal(
             includeThemeStyles
         );
 
-        openDebugPrintPreview({ html: debugContent });
+        openDebugPrintPreview({ html: restrictPrintHtml(debugContent) });
+    }
+
+    if (openInBrowser) {
+        await openBrowserPrintDocument(
+            app,
+            title,
+            content,
+            combinedCssString,
+            bodyClasses,
+            includeThemeStyles
+        );
+        return;
     }
 
     if (Platform.isAndroidApp) {

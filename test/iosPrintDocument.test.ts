@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App } from 'obsidian';
+import { App, TFile } from 'obsidian';
 
 const mocks = vi.hoisted(() => ({
     createIosPdfDocument: vi.fn()
@@ -9,7 +9,7 @@ vi.mock('../src/utils/iosPdfDocument', () => ({
     createIosPdfDocument: mocks.createIosPdfDocument
 }));
 
-import { openIosPrintDocument } from '../src/utils/iosPrintDocument';
+import { closeIosPrintModal, openIosPdfFile, openIosPrintDocument } from '../src/utils/iosPrintDocument';
 
 const PDF_BYTES = [
     0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37,
@@ -88,7 +88,7 @@ describe('openIosPrintDocument', () => {
         vi.clearAllMocks();
         document.body.replaceChildren();
         getMockNotices().length = 0;
-        mocks.createIosPdfDocument.mockResolvedValue(createPdfData());
+        mocks.createIosPdfDocument.mockResolvedValue({ data: createPdfData(), failedImageCount: 0 });
         delete (navigator as Partial<ShareNavigator>).share;
         delete (navigator as Partial<ShareNavigator>).canShare;
     });
@@ -227,5 +227,49 @@ describe('openIosPrintDocument', () => {
         expect(getMockNotices()).toContain('Could not create the printable PDF.');
         expect(share).not.toHaveBeenCalled();
         expect(document.querySelector('button')).toBeNull();
+    });
+
+    it('warns about images that fail while creating the PDF', async () => {
+        setShareApi(vi.fn(async () => undefined));
+        mocks.createIosPdfDocument.mockResolvedValue({ data: createPdfData(), failedImageCount: 2 });
+
+        await openIosPrintDocument(createApp(), 'Report', document.createElement('div'), '');
+
+        expect(getMockNotices()).toContain('2 images could not be included in the printable document.');
+    });
+
+    it('shares the original PDF file without converting it', async () => {
+        const share = vi.fn(async (_data?: ShareData) => undefined);
+        setShareApi(share);
+        const app = createApp();
+        vi.mocked(app.vault.readBinary).mockResolvedValue(createPdfData());
+
+        await openIosPdfFile(app, Object.assign(new TFile(), { basename: 'Slides', extension: 'pdf' }));
+        getShareButton().click();
+
+        expect(mocks.createIosPdfDocument).not.toHaveBeenCalled();
+        const file = share.mock.calls[0][0]!.files![0];
+        expect(file.name).toBe('Slides.pdf');
+        expect(Array.from(new Uint8Array(await readFile(file)))).toEqual(PDF_BYTES);
+    });
+
+    it('closes a waiting share window when the plugin is turned off', async () => {
+        setShareApi(vi.fn(async () => undefined));
+        await openIosPrintDocument(createApp(), 'Report', document.createElement('div'), '');
+
+        closeIosPrintModal();
+
+        expect(document.querySelector('button')).toBeNull();
+    });
+
+    it('gives up on a PDF file that cannot be read', async () => {
+        vi.useFakeTimers();
+        const app = createApp();
+        vi.mocked(app.vault.readBinary).mockReturnValue(new Promise(() => undefined));
+
+        const result = expect(openIosPdfFile(app, new TFile())).rejects.toThrow('too long');
+        await vi.advanceTimersByTimeAsync(30000);
+        await result;
+        vi.useRealTimers();
     });
 });

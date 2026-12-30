@@ -1,8 +1,11 @@
-import { App, Notice, TFile, arrayBufferToBase64 } from 'obsidian';
+import { App, Notice, requestUrl, TFile, arrayBufferToBase64 } from 'obsidian';
 import { createStandalonePrintHtml } from './runtimePrintStyles';
 import { syncPrintableCloneState } from './syncPrintableClone';
+import { withReadTimeout, withTimeout } from './withTimeout';
 
-const SOURCE_PATH_ATTRIBUTE = 'data-obsidian-print-source-path';
+const BLOCK_SELECTOR = 'address, article, aside, blockquote, details, div, dl, fieldset, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hr, main, nav, ol, p, pre, section, table, ul';
+export const SOURCE_PATH_ATTRIBUTE = 'data-obsidian-print-source-path';
+const REMOTE_IMAGE_TIMEOUT_MS = 10000;
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
     avif: 'image/avif',
@@ -30,11 +33,16 @@ export async function createPortablePrintDocument(
     content: HTMLElement,
     cssText: string,
     bodyClasses: string[] = [],
-    includeAppClasses = true
+    includeAppClasses = true,
+    inlineRemoteImages = false
 ): Promise<PortablePrintDocument> {
     const portableContent = content.cloneNode(true) as HTMLElement;
     syncPrintableCloneState(content, portableContent);
-    const failedImageCount = await inlineLocalImages(portableContent, app);
+    replaceBlockParagraphs(portableContent);
+    let failedImageCount = await inlineLocalImages(portableContent, app);
+    if (inlineRemoteImages) {
+        failedImageCount += await inlineRemoteImageData(portableContent);
+    }
 
     return {
         html: createStandalonePrintHtml(
@@ -48,13 +56,27 @@ export async function createPortablePrintDocument(
     };
 }
 
+function replaceBlockParagraphs(content: HTMLElement): void {
+    Array.from(content.querySelectorAll('p')).reverse().forEach((paragraph) => {
+        if (!paragraph.querySelector(BLOCK_SELECTOR)) {
+            return;
+        }
+
+        const block = createDiv();
+        Array.from(paragraph.attributes).forEach((attribute) => block.setAttribute(attribute.name, attribute.value));
+        block.classList.add('obsidian-print-paragraph');
+        block.append(...Array.from(paragraph.childNodes));
+        paragraph.replaceWith(block);
+    });
+}
+
 export function showPortableImageWarning(failedImageCount: number): void {
     if (failedImageCount === 0) {
         return;
     }
 
     const imageLabel = failedImageCount === 1 ? 'image' : 'images';
-    new Notice(`${failedImageCount} local ${imageLabel} could not be included in the printable document.`);
+    new Notice(`${failedImageCount} ${imageLabel} could not be included in the printable document.`);
 }
 
 async function inlineLocalImages(content: HTMLElement, app: App): Promise<number> {
@@ -62,6 +84,9 @@ async function inlineLocalImages(content: HTMLElement, app: App): Promise<number
 
     for (const image of Array.from(content.querySelectorAll<HTMLImageElement>('img'))) {
         const renderedSource = image.getAttribute('src') ?? '';
+        if (renderedSource.startsWith('//')) {
+            image.setAttribute('src', `https:${renderedSource}`);
+        }
         if (isPortableImageSource(renderedSource)) {
             continue;
         }
@@ -78,7 +103,7 @@ async function inlineLocalImages(content: HTMLElement, app: App): Promise<number
         }
 
         try {
-            const data = await app.vault.readBinary(imageFile);
+            const data = await withReadTimeout(app.vault.readBinary(imageFile));
             image.src = `data:${mimeType};base64,${arrayBufferToBase64(data)}`;
             image.removeAttribute('srcset');
         } catch {
@@ -87,6 +112,35 @@ async function inlineLocalImages(content: HTMLElement, app: App): Promise<number
     }
 
     return failedImageCount;
+}
+
+async function inlineRemoteImageData(content: HTMLElement): Promise<number> {
+    const images = Array.from(content.querySelectorAll<HTMLImageElement>('img'))
+        .filter((image) => /^https?:/i.test(image.getAttribute('src') ?? ''));
+    const results = await Promise.all(images.map(async (image) => {
+        try {
+            const response = await withTimeout(
+                requestUrl(image.src),
+                REMOTE_IMAGE_TIMEOUT_MS,
+                'Loading the image took too long.'
+            );
+            const mimeType = getHeader(response.headers, 'content-type')?.split(';')[0].trim() ?? '';
+            if (!mimeType.startsWith('image/')) {
+                return false;
+            }
+            image.src = `data:${mimeType};base64,${arrayBufferToBase64(response.arrayBuffer)}`;
+            image.removeAttribute('srcset');
+            return true;
+        } catch {
+            return false;
+        }
+    }));
+
+    return results.filter((isInlined) => !isInlined).length;
+}
+
+function getHeader(headers: Record<string, string>, name: string): string | undefined {
+    return Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
 }
 
 function resolveImageFile(app: App, embedPath: string | null | undefined, sourcePath: string): TFile | null {

@@ -1,11 +1,13 @@
-import { Notice } from 'obsidian';
+import { App, Notice } from 'obsidian';
 import { generateBasePrintContent } from './generateBasePrintContent';
+import { syncPrintableCloneState } from './syncPrintableClone';
 
 interface PrintableViewLike {
     containerEl?: HTMLElement;
 }
 
 interface GenerateViewContentOptions {
+    isBase?: boolean;
     leadingElements?: HTMLElement[];
     title?: string;
 }
@@ -33,10 +35,11 @@ const VIEW_CHROME_SELECTORS = [
 ];
 
 export function generateViewContent(
+    app: App,
     view: PrintableViewLike | null | undefined,
     options: GenerateViewContentOptions = {}
 ): HTMLElement | void {
-    const basePrintContent = generateBasePrintContent(view, options);
+    const basePrintContent = generateBasePrintContent(app, view, options);
     if (basePrintContent) {
         return basePrintContent;
     }
@@ -61,6 +64,7 @@ export function generateViewContent(
     wrapper.className = 'obsidian-print-note obsidian-print-view';
 
     const clonedRoot = sourceRoot.cloneNode(true) as HTMLElement;
+    syncPrintableCloneState(sourceRoot, clonedRoot);
     stripViewChrome(clonedRoot);
 
     wrapper.appendChild(clonedRoot);

@@ -49,8 +49,8 @@ export function openDebugPrintPreview({
             height: 600,
             show: true,
             webPreferences: {
-                nodeIntegration: true,
-                contextIsolation: false
+                nodeIntegration: false,
+                contextIsolation: true
             }
         });
 

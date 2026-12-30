@@ -6,12 +6,15 @@ https://github.com/user-attachments/assets/5882f08c-19e6-46da-b808-608b95376979
 
 *Screen recording of the plugin in use.*
 
+**What's new**: Read what changed in each version on the [releases page](https://github.com/marijnbent/obsidian-print/releases).
+
 ## Features
 
 - **Print the current note**: Trigger printing from the command palette, the printer ribbon, or by right-clicking a note.
 - **Print a selection**: Print only the selected text from the active editor.
 - **Print selected notes**: Select multiple Markdown notes in the File Explorer, then right-click to print them together.
 - **Print all notes in a folder**: Right-click on a folder or use the command palette to print all markdown notes in that folder.
+- **Print PDFs**: Print every page of a PDF in your vault, without opening it first.
 - **Print on desktop and mobile**: Use the system print dialog on desktop, generate an A4 PDF on iOS, or open a standalone print document in your Android browser.
 
 You can also add a shortcut to the print action for even quicker access.
@@ -68,13 +71,20 @@ The printed document's body contains the `obsidian-print` class. Wrap print-spec
 
 If you have trouble with the styling, enable Debug Mode to open an inspection window for the generated print document.
 
+## Troubleshooting
+
+- **The print window fails or Obsidian closes**: Run **Print: Current note from your browser** on desktop, then print from the browser. Theme fonts can look different there, and a browser installed with Flatpak or Snap may not be able to open the file.
+- **Nothing reaches the printer on macOS**: Some Obsidian versions cancel print jobs, also without this plugin. Print from your browser as described above, or choose **Save as PDF** in the print window and print that file from Preview. You can also quit Obsidian and start it with `open -a Obsidian --args --disable-features=EnableOopPrintDrivers`.
+- **Canvas files**: Export the canvas as an image, then print that image.
+
 ## Mobile printing
 
 The plugin supports Obsidian on iPhone, iPad, and Android.
 
 - **iOS and iPadOS**: The plugin generates an A4 PDF and shows a **Continue to print** button. Tap it to open the native share sheet, then select **Print**. Each PDF page is an image so Obsidian styles, local images, and characters stay intact. The text in the PDF is not selectable.
 - **Android**: The plugin saves a standalone HTML print document in the vault and opens it in your default browser. Use the browser menu to print it. Local images are included. The plugin reuses only files that it generated and does not replace your files.
+- **PDF files**: The original PDF goes to the iOS share sheet or opens in your default Android app. Print it from there.
 
 ## Privacy and network use
 
-The plugin has no telemetry, accounts, or plugin-owned online service. It does not upload vault content. Printing can load remote images that are already embedded in a note. Those requests go to the image host. Local images are read through the Obsidian vault API and are included as local data in portable print documents.
+The plugin has no telemetry, accounts, or plugin-owned online service. It does not upload vault content. Printing can load remote images that are already embedded in a note. Those requests go to the image host. Local images are read through the Obsidian vault API and are included as local data in portable print documents. On iOS, the plugin downloads those images itself to place them in the PDF. Printing from your browser on desktop saves the document in your system's temporary folder. The plugin tries to remove it when it unloads.

@@ -1,7 +1,9 @@
+import { App, Notice, RenderContext, requireApiVersion } from 'obsidian';
+
 type BasePropertyId = string;
 
 interface BaseValueLike {
-    renderTo?: (container: HTMLElement, context: { hoverPopover: null }) => void;
+    renderTo?: (container: HTMLElement, context: RenderContext | null) => void;
     toString: () => string;
 }
 
@@ -18,6 +20,8 @@ interface BaseEntryGroupLike {
     entries?: BaseEntryLike[];
     hasKey?: () => boolean;
 }
+
+type ReadableBaseEntryGroup = BaseEntryGroupLike & { entries: BaseEntryLike[] };
 
 interface BaseQueryResultLike {
     data?: BaseEntryLike[];
@@ -39,10 +43,24 @@ interface BaseDataViewLike {
     data?: BaseQueryResultLike;
 }
 
+interface BaseEntryGroup {
+    key: BaseValueLike | null;
+    entries: BaseEntryLike[];
+    hasKey: boolean;
+}
+
+interface BaseTableResult {
+    status: 'complete' | 'incomplete' | 'empty' | 'missing' | 'unreadable';
+    table: HTMLTableElement | null;
+}
+
 interface GenerateBasePrintContentOptions {
+    isBase?: boolean;
     leadingElements?: HTMLElement[];
     title?: string;
 }
+
+export const INCOMPLETE_BASE_MESSAGE = 'Some content of a base could not be read and may be missing from the print.';
 
 const MAX_BASE_VIEW_SEARCH_DEPTH = 5;
 const MAX_BASE_VIEW_SEARCH_PROPERTIES = 80;
@@ -56,17 +74,15 @@ const SKIPPED_BASE_VIEW_SEARCH_KEYS = new Set([
 ]);
 
 export function generateBasePrintContent(
+    app: App,
     view: unknown,
     options: GenerateBasePrintContentOptions = {}
 ): HTMLElement | null {
-    const baseView = findBaseDataView(view);
-    if (!baseView) {
-        return null;
+    const { status, table } = generateBaseTable(app, view);
+    if (['incomplete', 'unreadable'].includes(status) || (status === 'missing' && options.isBase)) {
+        new Notice(INCOMPLETE_BASE_MESSAGE);
     }
-
-    const properties = getBaseProperties(baseView);
-    const groups = getBaseEntryGroups(baseView);
-    if (properties.length === 0 || groups.every((group) => group.entries.length === 0)) {
+    if (!table) {
         return null;
     }
 
@@ -82,10 +98,34 @@ export function generateBasePrintContent(
 
     const wrapper = createDiv();
     wrapper.className = 'obsidian-print-note obsidian-print-view obsidian-print-base-view';
-    wrapper.appendChild(createBaseTable(baseView, properties, groups));
+    wrapper.appendChild(table);
     content.appendChild(wrapper);
 
     return content;
+}
+
+export function generateBaseTable(app: App, view: unknown): BaseTableResult {
+    const baseView = findBaseDataView(view);
+    if (!baseView) {
+        return { status: 'missing', table: null };
+    }
+
+    const groups = getBaseEntryGroups(baseView);
+    if (!groups) {
+        return { status: 'unreadable', table: null };
+    }
+    if (groups.every((group) => group.entries.length === 0)) {
+        return { status: 'empty', table: null };
+    }
+
+    const properties = getBaseProperties(baseView);
+    if (properties.length === 0) {
+        return { status: 'unreadable', table: null };
+    }
+
+    const renderContext = requireApiVersion('1.10.0') ? app.renderContext : null;
+    const { table, unreadableCells } = createBaseTable(renderContext, baseView, properties, groups);
+    return { status: unreadableCells > 0 ? 'incomplete' : 'complete', table };
 }
 
 function findBaseDataView(value: unknown, seen = new WeakSet<object>(), depth = 0): BaseDataViewLike | null {
@@ -151,29 +191,35 @@ function getBaseProperties(baseView: BaseDataViewLike): BasePropertyId[] {
     return [];
 }
 
-function getBaseEntryGroups(baseView: BaseDataViewLike): Array<{ key: BaseValueLike | null; entries: BaseEntryLike[]; hasKey: boolean }> {
+function getBaseEntryGroups(baseView: BaseDataViewLike): BaseEntryGroup[] | null {
     const groupedData = getObjectProperty(baseView.data, 'groupedData');
-    if (Array.isArray(groupedData) && groupedData.length > 0) {
-        return groupedData.filter(isBaseEntryGroupLike).map((group) => ({
+    if (Array.isArray(groupedData) && groupedData.length > 0 && groupedData.every(isReadableBaseGroup)) {
+        return groupedData.map((group) => ({
             key: group.key ?? null,
-            entries: Array.isArray(group.entries) ? group.entries.filter(isBaseEntryLike) : [],
+            entries: group.entries,
             hasKey: hasBaseGroupKey(group)
         }));
     }
 
     const entries = getObjectProperty(baseView.data, 'data');
-    return [{
-        key: null,
-        entries: Array.isArray(entries) ? entries.filter(isBaseEntryLike) : [],
-        hasKey: false
-    }];
+    if (!Array.isArray(entries) || !entries.every(isBaseEntryLike)) {
+        return null;
+    }
+
+    return [{ key: null, entries, hasKey: false }];
+}
+
+function isReadableBaseGroup(value: unknown): value is ReadableBaseEntryGroup {
+    return isBaseEntryGroupLike(value) && value.entries.every(isBaseEntryLike);
 }
 
 function createBaseTable(
+    context: RenderContext | null,
     baseView: BaseDataViewLike,
     properties: BasePropertyId[],
-    groups: Array<{ key: BaseValueLike | null; entries: BaseEntryLike[]; hasKey: boolean }>
-): HTMLTableElement {
+    groups: BaseEntryGroup[]
+): { table: HTMLTableElement; unreadableCells: number } {
+    let unreadableCells = 0;
     const table = createEl('table');
     table.className = 'obsidian-print-base-table';
 
@@ -205,7 +251,7 @@ function createBaseTable(
 
             const value = safeCall(baseView.data?.getSummaryValue, baseView.data, controller, entries, propertyId, summaryKey);
             cell.createDiv().textContent = summaryKey;
-            renderBaseValue(cell.createDiv(), value);
+            renderBaseValue(cell.createDiv(), value, context);
         });
     };
     groups.forEach((group) => {
@@ -214,7 +260,7 @@ function createBaseTable(
             groupRow.className = 'obsidian-print-base-group-row';
             const groupCell = createEl('th');
             groupCell.colSpan = properties.length;
-            renderBaseValue(groupCell, group.key);
+            renderBaseValue(groupCell, group.key, context);
             groupRow.appendChild(groupCell);
         }
 
@@ -226,7 +272,7 @@ function createBaseTable(
             const row = tbody.insertRow();
             properties.forEach((propertyId) => {
                 const cell = row.insertCell();
-                renderBaseEntryValue(cell, entry, propertyId);
+                unreadableCells += renderBaseEntryValue(cell, entry, propertyId, context) ? 0 : 1;
             });
         });
         if (!isGrouped) {
@@ -234,47 +280,59 @@ function createBaseTable(
         }
     });
 
-    return table;
+    return { table, unreadableCells };
 }
 
-function renderBaseEntryValue(cell: HTMLTableCellElement, entry: BaseEntryLike, propertyId: BasePropertyId): void {
-    const value = safeCall(entry.getValue, entry, propertyId);
-    if (!value) {
-        renderFallbackFileValue(cell, entry, propertyId);
-        return;
+function renderBaseEntryValue(cell: HTMLTableCellElement, entry: BaseEntryLike, propertyId: BasePropertyId, context: RenderContext | null): boolean {
+    let value: BaseValueLike | null | undefined;
+    let isReadable = typeof entry.getValue === 'function';
+    try {
+        value = entry.getValue?.(propertyId);
+    } catch {
+        isReadable = false;
     }
 
-    renderBaseValue(cell, value);
+    if (value) {
+        return renderBaseValue(cell, value, context);
+    }
+
+    return renderFallbackFileValue(cell, entry, propertyId) || isReadable;
 }
 
-function renderBaseValue(cell: HTMLElement, value: BaseValueLike | null | undefined): void {
+function renderBaseValue(cell: HTMLElement, value: BaseValueLike | null | undefined, context: RenderContext | null): boolean {
     if (!value) {
-        return;
+        return true;
     }
 
     if (typeof value.renderTo === 'function') {
         try {
-            value.renderTo(cell, { hoverPopover: null });
-            if (cell.childNodes.length > 0) {
-                return;
-            }
+            value.renderTo(cell, context);
+            return true;
         } catch {
             cell.textContent = '';
         }
     }
 
-    cell.textContent = getValueText(value);
+    try {
+        cell.textContent = value.toString();
+        return true;
+    } catch {
+        return false;
+    }
 }
 
-function renderFallbackFileValue(cell: HTMLTableCellElement, entry: BaseEntryLike, propertyId: BasePropertyId): void {
+function renderFallbackFileValue(cell: HTMLTableCellElement, entry: BaseEntryLike, propertyId: BasePropertyId): boolean {
     if (propertyId === 'file.name' && entry.file?.basename) {
         cell.textContent = entry.file.basename;
-        return;
+        return true;
     }
 
     if (propertyId === 'file.path' && entry.file?.path) {
         cell.textContent = entry.file.path;
+        return true;
     }
+
+    return false;
 }
 
 function getBasePropertyDisplayName(baseView: BaseDataViewLike, propertyId: BasePropertyId): string {
@@ -363,7 +421,7 @@ function isBaseEntryLike(value: unknown): value is BaseEntryLike {
     return getValue === undefined || typeof getValue === 'function';
 }
 
-function isBaseEntryGroupLike(value: unknown): value is BaseEntryGroupLike {
+function isBaseEntryGroupLike(value: unknown): value is ReadableBaseEntryGroup {
     if (!isRecord(value)) {
         return false;
     }
@@ -373,7 +431,7 @@ function isBaseEntryGroupLike(value: unknown): value is BaseEntryGroupLike {
     const hasKey = getObjectProperty(value, 'hasKey');
 
     return (key === undefined || key === null || isBaseValueLike(key))
-        && (entries === undefined || Array.isArray(entries))
+        && Array.isArray(entries)
         && (hasKey === undefined || typeof hasKey === 'function');
 }
 

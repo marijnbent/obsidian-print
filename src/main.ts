@@ -1,4 +1,4 @@
-import { Plugin, Notice, TFile, TFolder, MarkdownView } from 'obsidian';
+import { Plugin, Notice, Platform, TFile, TFolder, MarkdownView } from 'obsidian';
 import { PrintSettingTab } from './settings';
 import { loadPrintPluginSettings, PrintPluginSettings } from './types';
 import { openPrintModal } from './utils/printModal';
@@ -6,13 +6,27 @@ import { generatePreviewContent } from './utils/generatePreviewContent';
 import { generatePrintStyles } from './utils/generatePrintStyles';
 import { getFolderByActiveFile } from './utils/getFolderByActiveFile';
 import { getNoteCssClasses } from './utils/getNoteCssClasses';
+import { generatePdfContent } from './utils/generatePdfContent';
 import { generateViewContent } from './utils/generateViewContent';
+import { removeDesktopPrintFrames } from './utils/desktopPrintDocument';
+import { openAndroidPdfFile } from './utils/androidPrintDocument';
+import { closeIosPrintModal, openIosPdfFile } from './utils/iosPrintDocument';
+import { removeBrowserPrintFiles } from './utils/browserPrintDocument';
+import { allowPrinting, assertPrintingAllowed, cancelPrinting, PrintCancelledError } from './utils/printLifecycle';
+import { removeRenderStages } from './utils/renderedContent';
 
 const folderPrintOrderCollator = new Intl.Collator(undefined, {
     numeric: true,
     sensitivity: 'base',
     ignorePunctuation: true
 });
+
+const MULTI_NOTE_BATCH_SIZE = 8;
+const PREPARING_NOTICE_DELAY_MS = 700;
+
+function isMarkdownFile(file: TFile): boolean {
+    return file.extension.toLowerCase() === 'md';
+}
 
 interface ActiveFileViewLike {
     containerEl?: HTMLElement;
@@ -27,8 +41,10 @@ interface ResolvedPrintContent {
 
 export default class PrintPlugin extends Plugin {
     settings: PrintPluginSettings;
+    private isPreparingPrint = false;
 
     async onload() {
+        allowPrinting();
         this.settings = loadPrintPluginSettings(await this.loadData());
 
         // Keep the existing IDs because command IDs are stored in user hotkey settings.
@@ -49,6 +65,14 @@ export default class PrintPlugin extends Plugin {
             name: 'All notes in current folder',
             callback: async () => await this.printFolder(),
         });
+
+        if (Platform.isDesktopApp) {
+            this.addCommand({
+                id: 'open-note-in-browser',
+                name: 'Current note from your browser',
+                callback: async () => await this.printNoteFromBrowser(),
+            });
+        }
 
         this.addSettingTab(new PrintSettingTab(this.app, this));
 
@@ -79,7 +103,7 @@ export default class PrintPlugin extends Plugin {
         this.registerEvent(
             this.app.workspace.on('files-menu', (menu, files) => {
                 const selectedNotes = files.filter(
-                    (file): file is TFile => file instanceof TFile && file.extension === 'md'
+                    (file): file is TFile => file instanceof TFile && isMarkdownFile(file)
                 );
 
                 if (selectedNotes.length !== files.length || selectedNotes.length < 2) {
@@ -113,11 +137,75 @@ export default class PrintPlugin extends Plugin {
         );
     }
 
+    onunload() {
+        cancelPrinting();
+        closeIosPrintModal();
+        removeRenderStages();
+        removeBrowserPrintFiles();
+        removeDesktopPrintFrames();
+    }
+
     async printNote(file?: TFile) {
+        await this.runPrint(() => this.prepareNotePrint(file));
+    }
+
+    async printNoteFromBrowser() {
+        await this.runPrint(() => this.prepareNotePrint(undefined, true));
+    }
+
+    async printSelection() {
+        await this.runPrint(() => this.prepareSelectionPrint());
+    }
+
+    async printSelectedNotes(files: TFile[]) {
+        await this.runPrint(() => this.prepareSelectedNotesPrint(files));
+    }
+
+    async printFolder(folder?: TFolder) {
+        await this.runPrint(() => this.prepareFolderPrint(folder));
+    }
+
+    private async runPrint(print: () => Promise<void>): Promise<void> {
+        if (this.isPreparingPrint) {
+            new Notice('Already preparing a print.');
+            return;
+        }
+
+        this.isPreparingPrint = true;
+        let notice: Notice | undefined;
+        const noticeTimer = window.setTimeout(() => {
+            notice = new Notice('Preparing print…', 0);
+        }, PREPARING_NOTICE_DELAY_MS);
+
+        try {
+            await print();
+        } catch (error) {
+            if (!(error instanceof PrintCancelledError)) {
+                console.error('Could not print:', error);
+                new Notice('Could not print. Please try again.');
+            }
+        } finally {
+            window.clearTimeout(noticeTimer);
+            notice?.hide();
+            this.isPreparingPrint = false;
+        }
+    }
+
+    private async prepareNotePrint(file?: TFile, openInBrowser = false) {
         const resolvedFile = await this.resolveRequestedFile(file);
 
         if (!resolvedFile) {
             new Notice('No note to print.');
+            return;
+        }
+
+        if (resolvedFile.extension.toLowerCase() === 'pdf' && Platform.isIosApp) {
+            await openIosPdfFile(this.app, resolvedFile);
+            return;
+        }
+
+        if (resolvedFile.extension.toLowerCase() === 'pdf' && Platform.isAndroidApp) {
+            await openAndroidPdfFile(this.app, resolvedFile);
             return;
         }
 
@@ -126,10 +214,10 @@ export default class PrintPlugin extends Plugin {
             return;
         }
 
-        await this.openPrintableContent(resolvedFile.basename, printableContent);
+        await this.openPrintableContent(resolvedFile.basename, printableContent, openInBrowser);
     }
 
-    async printSelection() {
+    private async prepareSelectionPrint() {
         const printableSelection = await this.resolvePrintableSelection();
         if (!printableSelection) {
             return;
@@ -138,19 +226,20 @@ export default class PrintPlugin extends Plugin {
         await this.openPrintableContent(printableSelection.title, printableSelection);
     }
 
-    async printSelectedNotes(files: TFile[]) {
+    private async prepareSelectedNotesPrint(files: TFile[]) {
         await this.saveActiveFile();
 
         const selectedNotesContent = await this.buildMultiNotePrintContent(files);
+        if (!selectedNotesContent) {
+            return;
+        }
+
         await this.openPrintableContent('Selected notes', { content: selectedNotesContent });
     }
 
-    async printFolder(folder?: TFolder) {
-        if (!folder) {
-            await this.saveActiveFile();
-        }
-
+    private async prepareFolderPrint(folder?: TFolder) {
         const activeFolder = folder || await getFolderByActiveFile(this.app);
+        await this.saveActiveFile();
 
         if (!activeFolder) {
             new Notice('Could not resolve folder.');
@@ -165,20 +254,22 @@ export default class PrintPlugin extends Plugin {
         }
 
         const folderContent = await this.buildMultiNotePrintContent(files);
+        if (!folderContent) {
+            return;
+        }
+
         await this.openPrintableContent(activeFolder.name, { content: folderContent });
     }
 
     /**
      * Save the active file before printing, so we can retrieve the most recent content.
      */
-    async saveActiveFile(): Promise<TFile | null> {
+    async saveActiveFile(): Promise<void> {
         const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
 
         if (activeView) {
             await activeView.save();
         }
-
-        return this.app.workspace.getActiveFile();
     }
 
     async saveSettings() {
@@ -189,14 +280,25 @@ export default class PrintPlugin extends Plugin {
         const activeFile = this.app.workspace.getActiveFile();
 
         if (!file || file === activeFile) {
-            return await this.saveActiveFile();
+            await this.saveActiveFile();
         }
 
-        return file;
+        return file ?? activeFile;
     }
 
     private async resolvePrintableFileContent(file: TFile): Promise<ResolvedPrintContent | void> {
-        if (file.extension !== 'md') {
+        const extension = file.extension.toLowerCase();
+        if (extension === 'pdf') {
+            const content = await generatePdfContent(this.app, file);
+            return content ? { content } : undefined;
+        }
+
+        if (extension === 'canvas') {
+            new Notice('Canvas files cannot be printed directly. Export the canvas as an image, then print that image.');
+            return;
+        }
+
+        if (extension !== 'md') {
             const content = this.getPrintableNonMarkdownViewContent(file);
             return content ? { content } : undefined;
         }
@@ -217,19 +319,26 @@ export default class PrintPlugin extends Plugin {
             return;
         }
 
-        const content = await generatePreviewContent(selection, false, this.app, false);
+        const sourceFile = activeView.file;
+        const content = await generatePreviewContent(
+            selection,
+            false,
+            this.app,
+            false,
+            sourceFile?.path
+        );
         if (!content) {
             return;
         }
 
-        this.setPrintSourcePath(content, activeView.file);
+        this.setPrintSourcePath(content, sourceFile);
 
         return {
-            title: activeView.file?.basename
-                ? `${activeView.file.basename} snippet`
+            title: sourceFile
+                ? `${sourceFile.basename} snippet`
                 : 'Selection',
             content,
-            bodyClasses: this.applyNotePrintClasses(content, activeView.file)
+            bodyClasses: this.applyNotePrintClasses(content, sourceFile)
         };
     }
 
@@ -253,30 +362,56 @@ export default class PrintPlugin extends Plugin {
         };
     }
 
-    private async buildMultiNotePrintContent(files: TFile[]): Promise<HTMLElement> {
+    private async buildMultiNotePrintContent(files: TFile[]): Promise<HTMLElement | void> {
         const multiNoteContent = createDiv();
+        const skippedNotes: string[] = [];
 
-        for (const file of files) {
-            const printableContent = await this.resolvePrintableMarkdownFileContent(file);
-            if (!printableContent) {
-                continue;
-            }
+        for (let start = 0; start < files.length; start += MULTI_NOTE_BATCH_SIZE) {
+            assertPrintingAllowed();
+            const batch = files.slice(start, start + MULTI_NOTE_BATCH_SIZE);
+            const batchContent = await Promise.all(batch.map((file) => this.resolvePrintableMarkdownFileContent(file)));
 
-            if (!this.settings.combineFolderNotes && multiNoteContent.childElementCount > 0) {
-                printableContent.content.addClass('obsidian-print-page-break');
-            }
+            batchContent.forEach((printableContent, index) => {
+                if (!printableContent) {
+                    skippedNotes.push(batch[index].basename);
+                    return;
+                }
 
-            multiNoteContent.append(printableContent.content);
+                if (!this.settings.combineFolderNotes && multiNoteContent.childElementCount > 0) {
+                    printableContent.content.addClass('obsidian-print-page-break');
+                }
+
+                multiNoteContent.append(printableContent.content);
+            });
         }
 
-        return multiNoteContent;
+        if (skippedNotes.length > 0) {
+            new Notice(`Not printed: ${skippedNotes.join(', ')}`);
+        }
+
+        return multiNoteContent.childElementCount > 0 ? multiNoteContent : undefined;
     }
 
     private async openPrintableContent(
         title: string,
-        printableContent: ResolvedPrintContent
+        printableContent: ResolvedPrintContent,
+        openInBrowser = false
     ): Promise<void> {
         const cssString = await generatePrintStyles(this.app, this.manifest, this.settings);
+        assertPrintingAllowed();
+
+        if (openInBrowser) {
+            await openPrintModal(
+                this.app,
+                title,
+                printableContent.content,
+                this.settings,
+                cssString,
+                printableContent.bodyClasses,
+                true
+            );
+            return;
+        }
 
         if (printableContent.bodyClasses) {
             await openPrintModal(
@@ -331,8 +466,9 @@ export default class PrintPlugin extends Plugin {
             return;
         }
 
-        const content = generateViewContent(activeView, {
-            title: this.settings.printTitle ? file.basename : undefined
+        const content = generateViewContent(this.app, activeView, {
+            title: this.settings.printTitle ? file.basename : undefined,
+            isBase: file.extension.toLowerCase() === 'base'
         });
 
         if (content) {
@@ -357,7 +493,7 @@ export default class PrintPlugin extends Plugin {
 
     private getSortedMarkdownFiles(folder: TFolder): TFile[] {
         return folder.children
-            .filter((file): file is TFile => file instanceof TFile && file.extension === 'md')
+            .filter((file): file is TFile => file instanceof TFile && isMarkdownFile(file))
             .sort((left, right) => this.compareFolderPrintOrder(folder, left, right));
     }
 

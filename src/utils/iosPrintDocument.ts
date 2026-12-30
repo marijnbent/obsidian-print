@@ -1,9 +1,13 @@
-import { App, Modal, Notice } from 'obsidian';
+import { App, Modal, Notice, TFile } from 'obsidian';
 import {
     createPortablePrintDocument,
     showPortableImageWarning
 } from './portablePrintDocument';
 import { createIosPdfDocument } from './iosPdfDocument';
+import { assertPrintingAllowed } from './printLifecycle';
+import { withReadTimeout } from './withTimeout';
+
+let openModal: Modal | null = null;
 
 /** Prepare a PDF, then share it from a fresh tap required by iOS. */
 export async function openIosPrintDocument(
@@ -14,7 +18,6 @@ export async function openIosPrintDocument(
     bodyClasses: string[] = [],
     includeAppClasses = true
 ): Promise<void> {
-    const preparingNotice = new Notice('Preparing PDF…', 0);
     let failedImageCount = 0;
     let pdfData: ArrayBuffer;
 
@@ -25,30 +28,45 @@ export async function openIosPrintDocument(
             content,
             cssText,
             bodyClasses,
-            includeAppClasses
+            includeAppClasses,
+            true
         );
-        failedImageCount = portableDocument.failedImageCount;
-        pdfData = await createIosPdfDocument(portableDocument.html);
+        const pdfDocument = await createIosPdfDocument(portableDocument.html);
+        failedImageCount = Math.max(portableDocument.failedImageCount, pdfDocument.failedImageCount);
+        pdfData = pdfDocument.data;
     } catch (error) {
         console.error('Could not create the iOS print PDF:', error);
         new Notice('Could not create the printable PDF.');
         return;
-    } finally {
-        preparingNotice.hide();
     }
 
-    const file = new File([pdfData], createPrintFileName(title), {
+    assertPrintingAllowed();
+    showPortableImageWarning(failedImageCount);
+    sharePdf(app, title, pdfData);
+}
+
+export async function openIosPdfFile(app: App, file: TFile): Promise<void> {
+    const data = await withReadTimeout(app.vault.readBinary(file));
+    sharePdf(app, file.basename, data);
+}
+
+export function closeIosPrintModal(): void {
+    openModal?.close();
+}
+
+function sharePdf(app: App, title: string, data: ArrayBuffer): void {
+    assertPrintingAllowed();
+    const file = new File([data], createPrintFileName(title), {
         type: 'application/pdf'
     });
-
-    showPortableImageWarning(failedImageCount);
 
     if (!canShareFile(file)) {
         new Notice('This device cannot share the print PDF.');
         return;
     }
 
-    new IosPrintModal(app, file).open();
+    openModal = new IosPrintModal(app, file);
+    openModal.open();
 }
 
 class IosPrintModal extends Modal {
@@ -57,6 +75,10 @@ class IosPrintModal extends Modal {
     constructor(app: App, file: File) {
         super(app);
         this.file = file;
+    }
+
+    onClose(): void {
+        openModal = null;
     }
 
     onOpen(): void {

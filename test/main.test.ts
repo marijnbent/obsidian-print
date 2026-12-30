@@ -28,6 +28,7 @@ vi.mock('../src/utils/getFolderByActiveFile', () => ({
 }));
 
 import PrintPlugin from '../src/main';
+import { allowPrinting } from '../src/utils/printLifecycle';
 import { DEFAULT_SETTINGS } from '../src/types';
 import { MarkdownView, Platform, TFile, TFolder } from 'obsidian';
 
@@ -127,6 +128,7 @@ describe('PrintPlugin', () => {
         Platform.isDesktop = true;
         Platform.isMobile = false;
         Platform.isDesktopApp = true;
+        allowPrinting();
         Platform.isMobileApp = false;
         Platform.isIosApp = false;
         Platform.isAndroidApp = false;
@@ -212,6 +214,46 @@ describe('PrintPlugin', () => {
             'body { color: black; }',
             ['invoice', 'compact-print']
         );
+    });
+
+    it('keeps a selection tied to its own note when another note opens meanwhile', async () => {
+        const app = createApp();
+        const folder = createFolder('Notes');
+        const file = createFile('Notes/one.md', 'one', folder);
+        const content = document.createElement('div');
+        content.className = 'obsidian-print-note';
+        const activeView = createMarkdownView(file, 'Selected text');
+        app.workspace.getActiveViewOfType.mockReturnValue(activeView);
+        mocks.generatePreviewContent.mockImplementation(async () => {
+            activeView.file = createFile('Private/two.md', 'two', folder);
+            return content;
+        });
+
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        await plugin.printSelection();
+
+        expect(content.outerHTML).toContain('Notes/one.md');
+        expect(content.outerHTML).not.toContain('Private/two.md');
+        expect(mocks.openPrintModal.mock.calls[0][1]).toBe('one snippet');
+    });
+
+    it('stops reading the next notes when the plugin is turned off', async () => {
+        const app = createApp();
+        const folder = createFolder('Notes');
+        const files = Array.from({ length: 40 }, (_, index) => createFile(`Notes/${index}.md`, `${index}`, folder));
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        mocks.generatePreviewContent.mockImplementation(async () => {
+            plugin.onunload();
+            return document.createElement('div');
+        });
+
+        await plugin.printSelectedNotes(files);
+
+        expect(mocks.generatePreviewContent.mock.calls.length).toBeLessThan(files.length);
+        expect(mocks.openPrintModal).not.toHaveBeenCalled();
+        allowPrinting();
     });
 
     it('prints selected Markdown notes in the order supplied by the File Explorer', async () => {
@@ -471,6 +513,36 @@ describe('PrintPlugin', () => {
         expect((renderedContent as HTMLElement).querySelector('img')?.getAttribute('src')).toBe('app://local/Assets/diagram.png');
     });
 
+    it('reports notes that fail to render and prints the rest', async () => {
+        const app = createApp();
+        const folder = createFolder('Notes');
+        const files = ['one', 'two'].map((name) => createFile(`Notes/${name}.md`, name, folder));
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        mocks.generatePreviewContent.mockImplementation(async (file: TFile) => (
+            file === files[0] ? undefined : document.createElement('div')
+        ));
+
+        await plugin.printSelectedNotes(files);
+        expect(getMockNotices()).toContain('Not printed: one');
+        expect(mocks.openPrintModal).toHaveBeenCalledOnce();
+
+        mocks.openPrintModal.mockClear();
+        mocks.generatePreviewContent.mockResolvedValue(undefined);
+        await plugin.printSelectedNotes(files);
+        expect(mocks.openPrintModal).not.toHaveBeenCalled();
+    });
+
+    it('explains how to print a canvas instead of printing an empty page', async () => {
+        const plugin = createPlugin();
+        plugin.settings = { ...DEFAULT_SETTINGS };
+
+        await plugin.printNote(createFile('Map.canvas', 'Map', createFolder('')));
+
+        expect(getMockNotices().join()).toContain('Export the canvas as an image');
+        expect(mocks.openPrintModal).not.toHaveBeenCalled();
+    });
+
     it('asks to open a non-markdown file before printing when no rendered view is active', async () => {
         const app = createApp();
         const folder = createFolder('Assets');
@@ -581,5 +653,108 @@ describe('PrintPlugin', () => {
             'body { color: black; }',
             []
         );
+    });
+
+    it('prepares one print at a time and recovers after an error', async () => {
+        const app = createApp();
+        const file = createFile('Notes/daily.md', 'daily', createFolder('Notes'));
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        mocks.generatePreviewContent.mockResolvedValue(document.createElement('div'));
+        mocks.openPrintModal.mockRejectedValueOnce(new Error('Print failed'));
+        vi.spyOn(console, 'error').mockImplementationOnce(() => undefined);
+
+        await Promise.all([plugin.printNote(file), plugin.printNote(file)]);
+
+        expect(mocks.openPrintModal).toHaveBeenCalledOnce();
+        expect(getMockNotices()).toContain('Already preparing a print.');
+        expect(getMockNotices()).toContain('Could not print. Please try again.');
+
+        await plugin.printNote(file);
+        expect(mocks.openPrintModal).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps folder order when notes finish rendering out of order', async () => {
+        const app = createApp();
+        const folder = createFolder('Notes');
+        folder.children = Array.from({ length: 20 }, (_, index) => createFile(`Notes/${index}.md`, `${index}`, folder));
+        mocks.generatePreviewContent.mockImplementation(async (file: TFile) => {
+            await new Promise((resolve) => setTimeout(resolve, 20 - Number(file.basename)));
+            const content = document.createElement('div');
+            content.textContent = file.basename;
+            return content;
+        });
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+
+        await plugin.printFolder(folder);
+
+        const printed = mocks.openPrintModal.mock.calls[0][2] as HTMLElement;
+        expect(Array.from(printed.children, (note) => note.textContent)).toEqual(folder.children.map((file) => (file as TFile).basename));
+    });
+
+    it('does not print after the plugin is turned off', async () => {
+        const app = createApp();
+        const file = createFile('Notes/daily.md', 'daily', createFolder('Notes'));
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        mocks.generatePreviewContent.mockImplementation(async () => {
+            plugin.onunload();
+            return document.createElement('div');
+        });
+
+        await plugin.printNote(file);
+
+        expect(mocks.openPrintModal).not.toHaveBeenCalled();
+    });
+
+    it('opens the original PDF on Android', async () => {
+        const app = createApp();
+        app.openWithDefaultApp = vi.fn();
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        Platform.isAndroidApp = true;
+
+        await plugin.printNote(createFile('Files/Slides.PDF', 'Slides', createFolder('Files')));
+
+        expect(app.openWithDefaultApp).toHaveBeenCalledWith('Files/Slides.PDF');
+        expect(mocks.openPrintModal).not.toHaveBeenCalled();
+    });
+
+    it('prints the note that was open when printing started', async () => {
+        const app = createApp();
+        const folder = createFolder('Notes');
+        const first = createFile('Notes/A.md', 'A', folder);
+        const second = createFile('Notes/B.md', 'B', folder);
+        const view = createMarkdownView(first, '');
+        app.workspace.getActiveFile.mockReturnValue(first);
+        app.workspace.getActiveViewOfType.mockReturnValue(view);
+        view.save.mockImplementation(async () => {
+            app.workspace.getActiveFile.mockReturnValue(second);
+        });
+        mocks.generatePreviewContent.mockResolvedValue(document.createElement('div'));
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+
+        await plugin.printNote();
+
+        expect(mocks.generatePreviewContent.mock.calls[0][0]).toBe(first);
+    });
+
+    it('saves the open note and includes .MD files when printing a folder', async () => {
+        const app = createApp();
+        const folder = createFolder('Notes');
+        const files = [createFile('Notes/A.md', 'A', folder), createFile('Notes/B.MD', 'B', folder)];
+        folder.children = files;
+        const view = createMarkdownView(files[0], '');
+        app.workspace.getActiveViewOfType.mockReturnValue(view);
+        mocks.generatePreviewContent.mockImplementation(async () => document.createElement('div'));
+        const plugin = createPlugin(app);
+        plugin.settings = { ...DEFAULT_SETTINGS };
+
+        await plugin.printFolder(folder);
+
+        expect(view.save).toHaveBeenCalledOnce();
+        expect(mocks.generatePreviewContent.mock.calls.map(([file]) => file)).toEqual(files);
     });
 });

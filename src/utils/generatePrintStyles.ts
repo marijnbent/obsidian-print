@@ -1,6 +1,7 @@
 import { App, Notice, PluginManifest, normalizePath } from "obsidian";
 import { PrintPluginSettings } from "src/types";
 import { NORMALIZED_PRINT_STYLES } from "./normalizedPrintStyles";
+import { withReadTimeout } from './withTimeout';
 
 interface CustomCssLike {
     enabledSnippets: Set<string>;
@@ -42,7 +43,7 @@ async function getPluginStyles(app: App, manifest: PluginManifest): Promise<stri
     }
 
     try {
-        return await app.vault.adapter.read(`${manifest.dir}/styles.css`);
+        return await withReadTimeout(app.vault.adapter.read(`${manifest.dir}/styles.css`));
     } catch {
         new Notice('Default styling could not be located.');
         return '';
@@ -56,11 +57,11 @@ async function getUserSnippetStyles(app: App): Promise<string> {
 
     const path = getPrintSnippetPath(app);
     try {
-        if (!await getPrintSnippet(app)) {
+        if (!await withReadTimeout(getPrintSnippet(app))) {
             new Notice(`Custom print CSS was not found: ${path}. Printing without custom CSS.`);
             return '';
         }
-        return await app.vault.adapter.read(path);
+        return await withReadTimeout(app.vault.adapter.read(path));
     } catch {
         new Notice(`Could not read custom print CSS: ${path}. Printing without custom CSS.`);
         return '';

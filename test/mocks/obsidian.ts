@@ -110,7 +110,16 @@ export class MarkdownView {
     async save(): Promise<void> {}
 }
 
+export function parseLinktext(linktext: string): { path: string; subpath: string } {
+    const index = linktext.indexOf('#');
+    return index < 0
+        ? { path: linktext, subpath: '' }
+        : { path: linktext.slice(0, index), subpath: linktext.slice(index) };
+}
+
 export class Component {
+    load(): void {}
+
     unload(): void {}
 }
 
@@ -218,6 +227,18 @@ export class PluginSettingTab {
 }
 
 export class FileSystemAdapter {}
+
+export async function requestUrl(_url: string): Promise<unknown> {
+    throw new Error('Offline');
+}
+
+export function requireApiVersion(): boolean {
+    return true;
+}
+
+export async function loadPdfJs(): Promise<unknown> {
+    return {};
+}
 
 export function normalizePath(path: string): string {
     return path.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^\/|\/$/g, '');

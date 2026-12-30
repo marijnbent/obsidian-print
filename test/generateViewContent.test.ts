@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { INCOMPLETE_BASE_MESSAGE } from '../src/utils/generateBasePrintContent';
 import { generateViewContent } from '../src/utils/generateViewContent';
 
 function createValue(text: string) {
@@ -10,6 +11,8 @@ function createValue(text: string) {
         }
     };
 }
+
+const app = { renderContext: { hoverPopover: null } };
 
 describe('generateViewContent', () => {
     it('prints complete Bases query data instead of cloning only mounted viewport rows', () => {
@@ -52,7 +55,7 @@ describe('generateViewContent', () => {
             currentView: baseView
         };
 
-        const content = generateViewContent(activeView as never, {
+        const content = generateViewContent(app as never, activeView as never, {
             title: 'bb'
         });
 
@@ -97,7 +100,7 @@ describe('generateViewContent', () => {
             }
         };
 
-        const content = generateViewContent({ currentView: baseView } as never)!;
+        const content = generateViewContent(app as never, { currentView: baseView } as never)!;
         const rows = Array.from(content.querySelectorAll('tbody tr'));
         const summaries = Array.from(content.querySelectorAll('.obsidian-print-base-summary-row'));
         expect(summaries).toHaveLength(grouped ? 2 : 1);
@@ -119,6 +122,31 @@ describe('generateViewContent', () => {
         expect(content.textContent).toContain('Off-screen row');
     });
 
+    it('renders Bases links through the app context and leaves empty values blank', () => {
+        const link = {
+            toString: () => '[[Child|Alias]]',
+            renderTo: (element: HTMLElement, context: unknown) => {
+                if (context !== app.renderContext) {
+                    throw new TypeError('renderFileLink is not a function');
+                }
+                element.textContent = 'Alias';
+            }
+        };
+        const empty = { toString: () => 'null', renderTo: () => undefined };
+        const literal = createValue('null');
+        const values: Record<string, unknown> = { link, empty, literal };
+        const baseView = {
+            config: {
+                getOrder: () => ['link', 'empty', 'literal'],
+                getDisplayName: (property: string) => property
+            },
+            data: { data: [{ getValue: (property: string) => values[property] }] }
+        };
+
+        const content = generateViewContent(app as never, { currentView: baseView } as never);
+        expect(Array.from(content!.querySelectorAll('td'), (cell) => cell.textContent)).toEqual(['Alias', '', 'null']);
+    });
+
     it('keeps table data when a summary calculation fails', () => {
         const baseView = {
             queryController: {},
@@ -133,8 +161,20 @@ describe('generateViewContent', () => {
             }
         };
 
-        const content = generateViewContent({ currentView: baseView } as never);
+        const content = generateViewContent(app as never, { currentView: baseView } as never);
         expect(content?.textContent).toContain('My note');
+    });
+
+    it('warns when only the visible part of a base can be printed', () => {
+        const containerEl = document.createElement('div');
+        containerEl.innerHTML = '<div class="bases-view">Visible row</div>';
+        const notices = (globalThis as { __obsidianMockNotices?: string[] }).__obsidianMockNotices ??= [];
+        notices.length = 0;
+
+        const content = generateViewContent(app as never, { containerEl }, { isBase: true });
+
+        expect(content?.textContent).toBe('Visible row');
+        expect(notices).toEqual([INCOMPLETE_BASE_MESSAGE]);
     });
 
     it('falls back to cloning rendered views when no Bases query data is available', () => {
@@ -146,7 +186,7 @@ describe('generateViewContent', () => {
         imageView.appendChild(imageElement);
         viewContainer.appendChild(imageView);
 
-        const content = generateViewContent({
+        const content = generateViewContent(app as never, {
             containerEl: viewContainer
         });
 

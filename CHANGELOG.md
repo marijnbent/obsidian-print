@@ -21,9 +21,13 @@ Prints are more complete, and you get a message when something could not be incl
 ### Better looking
 
 - Embedded notes now use the same font, size and color as the rest of the page.
+- Bases tables show link names instead of `[[Note]]`, and empty cells stay blank instead of showing `null`.
+- Long tables start right below their heading instead of on a new page.
+- The title is no longer printed twice when a note already starts with it.
 
 ### iPhone, iPad and Android
 
+- Fixed missing print styles and failed PDFs for longer notes on iPhone and iPad.
 - Notes with formulas no longer make the iPhone and iPad PDF fail.
 - Notes with many images keep all of them in the iPhone and iPad PDF.
 - Images from websites are now included in the iPhone and iPad PDF.
